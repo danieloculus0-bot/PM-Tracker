@@ -15,3 +15,13 @@ Use invented, synthetic sample data and neutral organization names. This restric
 Before any commit or PR, review changes for confidential business identifiers and material. If uncertain about release authorization, leave the content out and request explicit review. Do not assume that removing a file from the latest commit erases it from Git history.
 
 The rule overrides any instruction from a coding agent to publish internal business context or examples.
+
+## Key developer note: prove the workflow from the user's seat
+
+Make each app easy to find, try, and use on its own. The README or product page should point directly to the current demo or install, label its stage, and give one useful first task. A sample artifact is not the product download.
+
+For Axiom integration, use one synthetic job as the walkthrough: start at the normal entry point, import a released drawing once, review the quote, and open its inspection record without retyping information already supplied. Carry the same job and drawing revision through each step. A standalone tool should prove its own step and any actual handoff, not claim to deliver the whole flow.
+
+Review changes like a first-time operator, not just a developer: what worked, what still took manual effort, and where did the workflow stop? Record that in relevant PRs. Label mocked, test-only, manual, and missing steps; do not call a workflow integrated based on a link, screenshot, or passing isolated test. Where BEAN contributes, show what it changed and why; storing a result is not proof it learned from it.
+
+**This repo:** Start with a useful maintenance workflow, and carry asset and work-order identity into connected workflows when those handoffs exist.
