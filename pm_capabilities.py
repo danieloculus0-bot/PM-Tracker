@@ -17,8 +17,9 @@ Evidence classes, per task:
   administrative starting value, not a record that the work was done.
 - ``none``: nothing.
 
-Known limits stated in every receipt: app-entered and imported completions share one table
-and cannot be told apart; completion rows carry no verifier other than the operator name.
+Known limits stated in every receipt: completions recorded before the ``result``/``source``
+columns existed cannot be told apart as app-entered or imported; completion rows carry no
+verifier other than the operator name.
 """
 from __future__ import annotations
 
@@ -53,9 +54,9 @@ _MANIFEST = {
     }],
 }
 
-LIMITATIONS = ("App-entered and imported completions share one table and cannot be told apart. "
-               "Completion rows name an operator but carry no independent verifier. "
-               "Pass/Fail is read from the workbook Completion_Log where a matching row exists.")
+LIMITATIONS = ("Completions recorded before the result/source columns existed cannot be told apart as app-entered "
+               "or imported; for those, Pass/Fail is read from the workbook Completion_Log where a matching row "
+               "exists. Completion rows name an operator but carry no independent verifier.")
 
 
 def manifest() -> dict:
@@ -156,11 +157,14 @@ def _machines(pm, folder: Path, day: date) -> list:
         rows = []
         for t in (t for t in tasks if t["machine_id"] == m["machine_id"]):
             latest = pm.latest_completion(t["machine_id"], t["task_id"])
-            completed, evidence, operator = None, "none", None
+            completed, evidence, operator, source = None, "none", None, None
             if latest:
                 completed = pm.parse_dateish(latest["completed_at"])
                 operator = latest["operator_name"]
-                verdict = log.get((t["machine_id"], t["task_id"], completed.date().isoformat()))
+                columns = latest.keys()
+                stored = latest["result"] if "result" in columns else None     # newer databases record it
+                source = latest["source"] if "source" in columns else None
+                verdict = stored or log.get((t["machine_id"], t["task_id"], completed.date().isoformat()))
                 if verdict == "fail":
                     evidence = "failed_completion"
                 elif not str(operator or "").strip() or verdict == "blank":
@@ -176,7 +180,8 @@ def _machines(pm, folder: Path, day: date) -> list:
             else:
                 status, next_due = "unverified", None
             rows.append({"task_id": t["task_id"], "task_name": t["task_name"], "frequency_days": t["frequency_days"],
-                         "evidence": evidence, "completed_at": completed.isoformat() if completed else None,
+                         "evidence": evidence, "record_source": source if latest else None,
+                         "completed_at": completed.isoformat() if completed else None,
                          "operator": operator, "verified_next_due": next_due, "verified_status": status})
         con = sqlite3.connect(folder / "pm_app.db")
         con.row_factory = sqlite3.Row

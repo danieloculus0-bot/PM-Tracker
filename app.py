@@ -80,6 +80,14 @@ def init_db():
         )
     """)
 
+    # Additive, idempotent migration: older databases gain these columns; existing rows keep NULL
+    # (result unknown, source unknown) and are never rewritten.
+    existing = {row[1] for row in cur.execute("PRAGMA table_info(completions)")}
+    if "result" not in existing:
+        cur.execute("ALTER TABLE completions ADD COLUMN result TEXT")      # 'pass' | 'fail' | NULL
+    if "source" not in existing:
+        cur.execute("ALTER TABLE completions ADD COLUMN source TEXT")      # 'app' | 'import' | NULL
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS maintenance_requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -324,6 +332,25 @@ def latest_completion(machine_id, task_id):
     return row
 
 
+def latest_good_completion(machine_id, task_id):
+    """Latest completion that was not recorded as a failed PM (a failed PM does not reset the schedule)."""
+    conn = db()
+    row = conn.execute("""
+        SELECT *
+        FROM completions
+        WHERE machine_id = ? AND task_id = ? AND (result IS NULL OR result != 'fail')
+        ORDER BY datetime(completed_at) DESC
+        LIMIT 1
+    """, (machine_id, task_id)).fetchone()
+    conn.close()
+    return row
+
+
+def normalize_result(value):
+    text = str(value or "").strip().lower()
+    return {"pass": "pass", "passed": "pass", "p": "pass", "fail": "fail", "failed": "fail", "f": "fail"}.get(text)
+
+
 def recent_completions(limit=15):
     conn = db()
     rows = conn.execute("""
@@ -339,8 +366,8 @@ def recent_completions(limit=15):
 def add_completion(machine_id, task_id, operator_name, notes):
     conn = db()
     conn.execute("""
-        INSERT INTO completions (machine_id, task_id, operator_name, completion_notes, completed_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO completions (machine_id, task_id, operator_name, completion_notes, completed_at, source)
+        VALUES (?, ?, ?, ?, ?, 'app')
     """, (machine_id, task_id, operator_name, notes, datetime.now().isoformat(timespec="seconds")))
     conn.commit()
     conn.close()
@@ -348,12 +375,17 @@ def add_completion(machine_id, task_id, operator_name, notes):
 
 def task_runtime(task):
     latest = latest_completion(task["machine_id"], task["task_id"])
-    if latest:
-        last_completed = parse_dateish(latest["completed_at"])
-        completed_by = latest["operator_name"]
+    last_failed = bool(latest) and latest["result"] == "fail"
+    good = latest_good_completion(task["machine_id"], task["task_id"]) if last_failed else latest
+    if good:
+        last_completed = parse_dateish(good["completed_at"])
+        completed_by = good["operator_name"]
+        last_completed_source = "completion"
     else:
+        # The workbook's Last Completed column seeds the schedule; it is not a logged completion.
         last_completed = task["last_completed_seed"]
         completed_by = ""
+        last_completed_source = "baseline_seed" if last_completed else None
 
     next_due = None
     if last_completed and task["frequency_days"]:
@@ -377,8 +409,15 @@ def task_runtime(task):
             status = "soon"
             label = "DUE SOON"
 
+    if last_failed:
+        # A failed PM is never shown as clear: the work must be repeated.
+        status = "failed"
+        label = "LAST PM FAILED"
+
     return {
         **task,
+        "last_completed_source": last_completed_source,
+        "last_failed_at": parse_dateish(latest["completed_at"]) if last_failed else None,
         "last_completed": last_completed,
         "next_due": next_due,
         "status": status,
@@ -392,10 +431,15 @@ def machine_summary(machine, tasks):
     overdue = sum(1 for t in rt_tasks if t["status"] == "overdue")
     today = sum(1 for t in rt_tasks if t["status"] == "today")
     soon = sum(1 for t in rt_tasks if t["status"] == "soon")
+    failed = sum(1 for t in rt_tasks if t["status"] == "failed")
 
     overall = "clear"
     overall_label = "CLEAR"
-    if overdue > 0:
+    if failed > 0:
+        # A failed PM outranks every schedule state: the machine is not clear until the PM is repeated.
+        overall = "failed"
+        overall_label = "PM FAILED"
+    elif overdue > 0:
         overall = "overdue"
         overall_label = "OVERDUE"
     elif today > 0:
@@ -414,6 +458,7 @@ def machine_summary(machine, tasks):
         "overdue": overdue,
         "today": today,
         "soon": soon,
+        "failed": failed,
         "overall": overall,
         "overall_label": overall_label,
         "next_due": next_due,
@@ -426,9 +471,23 @@ def all_machine_summaries():
     return [machine_summary(m, tasks) for m in machines]
 
 
+def last_completed_text(task):
+    """Escaped display text; seeded baseline dates are labeled, never shown as logged completions."""
+    if not task["last_completed"]:
+        text = "No history"
+    elif task.get("last_completed_source") == "baseline_seed":
+        text = f"{fmt_date(task['last_completed'])} (baseline, not a logged completion)"
+    else:
+        text = fmt_date(task["last_completed"])
+    if task.get("last_failed_at"):
+        text += f" | last PM failed {fmt_date(task['last_failed_at'])}"
+    return html_escape(text)
+
+
 def status_class(status):
     return {
         "overdue": "status-overdue",
+        "failed": "status-overdue",
         "today": "status-today",
         "soon": "status-soon",
         "clear": "status-clear",
@@ -1321,6 +1380,7 @@ def dashboard():
     due_today = sum(1 for s in summaries for t in s["tasks"] if t["status"] == "today")
     due_soon = sum(1 for s in summaries for t in s["tasks"] if t["status"] == "soon")
     overdue_machines = sum(1 for s in summaries if s["overall"] == "overdue")
+    failed_pms = sum(s["failed"] for s in summaries)
     completed_today = 0
     today = datetime.now().date()
     for r in recent_completions(500):
@@ -1423,6 +1483,7 @@ def dashboard():
         <div class="kpi"><div class="label">Due Soon</div><div class="value">{due_soon}</div></div>
         <div class="kpi"><div class="label">Completed Today</div><div class="value">{completed_today}</div></div>
         <div class="kpi"><div class="label">Open Requests</div><div class="value">{open_request_count}</div></div>
+        <div class="kpi"><div class="label">Last PM Failed</div><div class="value">{failed_pms}</div></div>
     </div>
 
     <section class="panel">
@@ -1498,8 +1559,8 @@ def clear_due_tasks():
         try:
             conn.executemany("""
                 INSERT INTO completions
-                    (machine_id, task_id, operator_name, completion_notes, completed_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (machine_id, task_id, operator_name, completion_notes, completed_at, source)
+                VALUES (?, ?, ?, ?, ?, 'app')
             """, records)
             conn.commit()
         except Exception:
@@ -1583,7 +1644,7 @@ def machine(machine_id):
             <div class="pill {status_class(task["status"])}">{html_escape(task["status_label"])}</div>
             <div class="detail-line">Description: {html_escape(task["task_description"])}</div>
             <div class="detail-line">Frequency: {html_escape(str(task["frequency_days"]) + " days") if task["frequency_days"] else "Not set"}</div>
-            <div class="detail-line">Last Completed: {html_escape(fmt_date(task["last_completed"])) if task["last_completed"] else "No history"}</div>
+            <div class="detail-line">Last Completed: {last_completed_text(task)}</div>
             <div class="detail-line">Next Due: {html_escape(fmt_date(task["next_due"])) if task["next_due"] else "Not scheduled"}</div>
             <div class="detail-line">Responsible Role: {html_escape(task["responsible_role"]) if task["responsible_role"] else "Not listed"}</div>
             <div class="detail-line">Estimated Minutes: {html_escape(task["estimated_minutes"]) if task["estimated_minutes"] else "Not listed"}</div>
@@ -1660,7 +1721,7 @@ def clear_all_machine_tasks(machine_id):
         <tr>
             <td>{html_escape(task["task_name"] or task["task_description"])}</td>
             <td><span class="pill {status_class(task["status"])}">{html_escape(task["status_label"])}</span></td>
-            <td>{html_escape(fmt_date(task["last_completed"])) if task["last_completed"] else "No history"}</td>
+            <td>{last_completed_text(task)}</td>
         </tr>
         """
     body = f"""
@@ -2189,10 +2250,12 @@ def import_data():
                         if not db_exists:
                             conn.execute("""
                                 INSERT INTO completions
-                                    (machine_id, task_id, operator_name, completion_notes, completed_at)
-                                VALUES (?, ?, ?, ?, ?)
+                                    (machine_id, task_id, operator_name, completion_notes, completed_at, result,
+                                     source)
+                                VALUES (?, ?, ?, ?, ?, ?, 'import')
                             """, (machine_id, task_id, completed_by,
-                                  str(row.get("Notes") or "").strip(), stamp))
+                                  str(row.get("Notes") or "").strip(), stamp,
+                                  normalize_result(row.get("Pass/Fail"))))
                             completions_added += 1
                     conn.commit()
                 except Exception:

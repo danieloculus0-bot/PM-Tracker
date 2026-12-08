@@ -94,7 +94,8 @@ class EquipmentStatus(unittest.TestCase):
         self.assertEqual([r["request_number"] for r in s["TAP-1"]["open_requests"]], ["MR-1"])
 
     def test_dashboard_and_report_disagree_where_documented(self):
-        """The dashboard counts the failed PM as done; this report does not."""
+        """Rows written before the result column existed carry no result, so the dashboard cannot know the
+        PM failed; this report still finds the Fail in the workbook log."""
         pm = self.cap.load_app()
         tasks = pm.read_tasks()
         tap = pm.task_runtime(next(t for t in tasks if t["machine_id"] == "TAP-1"))
