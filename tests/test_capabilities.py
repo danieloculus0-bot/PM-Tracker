@@ -31,13 +31,16 @@ def build_site(folder: Path):
     tasks.append(["T-DRL", "DRL-1", "Spindle lube", 30, "2026-11-20"])   # seed only
     tasks.append(["T-TAP", "TAP-1", "Torque clutch", 30, None])
     tasks.append(["T-SAW", "SAW-1", "Blade guard", 30, None])           # nothing at all
+    tasks.append(["T-SAW2", "SAW-1", "Coolant", 30, None])              # imported with a blank result
     log = wb.create_sheet("Completion_Log")
     log.append(["Completion ID", "Machine ID", "Task ID", "Completed By", "Completion Date", "Completion Time",
                 "Notes", "Pass/Fail"])
     log.append(["C1", "LZR-1", "T-LZR", "Tech A", datetime(2026, 11, 25), None, "", "Pass"])
     log.append(["C2", "TAP-1", "T-TAP", "Tech B", datetime(2026, 11, 26), None, "clutch slips", "Fail"])
+    log.append(["C3", "SAW-1", "T-SAW2", "Tech C", datetime(2026, 11, 27), None, "", None])
     wb.save(folder / "pm_data.xlsx")
-    pm = importlib.import_module("app")
+    import pm_capabilities
+    pm = pm_capabilities.load_app()
     saved = (pm.DB_FILE, pm.EXCEL_FILE)
     pm.DB_FILE, pm.EXCEL_FILE = folder / "pm_app.db", folder / "pm_data.xlsx"
     pm.init_db()
@@ -46,6 +49,8 @@ def build_site(folder: Path):
                 "VALUES ('LZR-1','T-LZR','Tech A','', '2026-11-25T08:00:00')")
     con.execute("INSERT INTO completions (machine_id, task_id, operator_name, completion_notes, completed_at) "
                 "VALUES ('TAP-1','T-TAP','Tech B','clutch slips', '2026-11-26T09:00:00')")
+    con.execute("INSERT INTO completions (machine_id, task_id, operator_name, completion_notes, completed_at) "
+                "VALUES ('SAW-1','T-SAW2','Tech C','', '2026-11-27T10:00:00')")
     con.execute("INSERT INTO maintenance_requests (request_number, submitted_by, submitted_at, machine_id, priority, "
                 "description, status) VALUES ('MR-1','Op','2026-12-01T07:00:00','TAP-1','High','Clutch slipping','Open')")
     con.commit()
@@ -55,7 +60,6 @@ def build_site(folder: Path):
 
 class EquipmentStatus(unittest.TestCase):
     def setUp(self):
-        self._loaded_app = "app" in sys.modules
         self._tmp = tempfile.TemporaryDirectory(prefix="pm-cap-")
         self.dir = Path(self._tmp.name)
         self._saved = build_site(self.dir)
@@ -63,10 +67,8 @@ class EquipmentStatus(unittest.TestCase):
         self.cap = pm_capabilities
 
     def tearDown(self):
-        import app as pm
+        pm = self.cap.load_app()
         pm.DB_FILE, pm.EXCEL_FILE = self._saved   # the web app's own paths, untouched for other tests
-        if not self._loaded_app:                  # app binds its paths at import; let later tests import it fresh
-            sys.modules.pop("app", None)
         self._tmp.cleanup()
 
     def status(self):
@@ -87,11 +89,13 @@ class EquipmentStatus(unittest.TestCase):
         self.assertEqual(s["TAP-1"]["tasks"][0]["evidence"], "failed_completion")
         self.assertEqual(s["TAP-1"]["tasks"][0]["verified_status"], "unverified")
         self.assertEqual(s["SAW-1"]["tasks"][0]["evidence"], "none")
+        self.assertEqual(s["SAW-1"]["tasks"][1]["evidence"], "unconfirmed_result")
+        self.assertEqual(s["SAW-1"]["tasks"][1]["verified_status"], "unverified")
         self.assertEqual([r["request_number"] for r in s["TAP-1"]["open_requests"]], ["MR-1"])
 
     def test_dashboard_and_report_disagree_where_documented(self):
         """The dashboard counts the failed PM as done; this report does not."""
-        import app as pm
+        pm = self.cap.load_app()
         tasks = pm.read_tasks()
         tap = pm.task_runtime(next(t for t in tasks if t["machine_id"] == "TAP-1"))
         self.assertIsNotNone(tap["next_due"])                  # dashboard: scheduled from the failed completion
@@ -109,6 +113,18 @@ class EquipmentStatus(unittest.TestCase):
                     {"version": 1, "operation": "equipment_status", "data_dir": str(self.dir), "extra": 1}):
             with self.assertRaises(ValueError):
                 self.cap.execute(bad)
+
+    def test_never_imports_another_programs_app_module(self):
+        """EZ-FEA (and others) ship a top-level app.py; the manifest must load PM Tracker's own."""
+        fake = Path(self._tmp.name) / "decoy"
+        fake.mkdir()
+        (fake / "app.py").write_text("raise ImportError('wrong app.py imported')\n")
+        sys.path.insert(0, str(fake))
+        sys.modules.pop("app", None)
+        try:
+            self.assertTrue(self.status())
+        finally:
+            sys.path.remove(str(fake))
 
     def test_cli_transport(self):
         out = subprocess.run([sys.executable, "-m", "pm_capabilities"], cwd=ROOT, capture_output=True, text=True,

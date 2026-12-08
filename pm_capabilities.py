@@ -7,8 +7,10 @@ maintenance requests. It adds the one thing the dashboard does not show: **what 
 evidence stands behind each "last completed" date**.
 
 Evidence classes, per task:
-- ``verified_completion``: a completion row in ``pm_app.db`` with an operator name, and no
-  matching ``Completion_Log`` row marked Fail.
+- ``verified_completion``: a completion row in ``pm_app.db`` with an operator name, whose matching
+  ``Completion_Log`` row (if any) says Pass.
+- ``unconfirmed_result``: a completion row with no operator name, or whose matching log row has a
+  blank or unrecognized Pass/Fail.
 - ``failed_completion``: the matching ``Completion_Log`` row says Fail. The dashboard still
   counts it as done (Pass/Fail is not stored in the database); this report does not.
 - ``baseline_seed``: only the workbook's ``Last Completed``/``Next Due`` seed columns. An
@@ -65,7 +67,10 @@ def _digest(path: Path) -> str | None:
 
 
 def _log_results(workbook_path: Path) -> dict:
-    """(machine, task, date) -> 'pass' | 'fail' from the workbook Completion_Log."""
+    """(machine, task, date) -> 'pass' | 'fail' | 'blank' from the workbook Completion_Log.
+
+    Matched by calendar date; two results for one task on one day resolve to the last row.
+    """""
     from openpyxl import load_workbook
     out = {}
     wb = load_workbook(workbook_path, data_only=True, read_only=True)
@@ -85,11 +90,30 @@ def _log_results(workbook_path: Path) -> dict:
                 continue
             day = when.date() if isinstance(when, datetime) else when if isinstance(when, date) else \
                 datetime.fromisoformat(str(when)[:10]).date()
-            if verdict in ("pass", "fail"):
-                out[(machine, task, day.isoformat())] = verdict
+            out[(machine, task, day.isoformat())] = verdict if verdict in ("pass", "fail") else "blank"
     finally:
         wb.close()
     return out
+
+
+def load_app():
+    """PM Tracker's own ``app.py``, loaded by path under a unique name.
+
+    ``import app`` is ambiguous once other programs share the interpreter (EZ-FEA also ships a
+    top-level ``app.py``), so the manifest never imports it by that name.
+    """
+    import importlib.util
+    name = "pm_tracker_app"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / "app.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return sys.modules[name]
 
 
 class _bound:
@@ -98,7 +122,7 @@ class _bound:
         self.dir = data_dir
 
     def __enter__(self):
-        import app as pm
+        pm = load_app()
         self.pm, self.saved = pm, (pm.EXCEL_FILE, pm.DB_FILE)
         pm.EXCEL_FILE, pm.DB_FILE = self.dir / "pm_data.xlsx", self.dir / "pm_app.db"
         return pm
@@ -137,7 +161,12 @@ def _machines(pm, folder: Path, day: date) -> list:
                 completed = pm.parse_dateish(latest["completed_at"])
                 operator = latest["operator_name"]
                 verdict = log.get((t["machine_id"], t["task_id"], completed.date().isoformat()))
-                evidence = "failed_completion" if verdict == "fail" else "verified_completion"
+                if verdict == "fail":
+                    evidence = "failed_completion"
+                elif not str(operator or "").strip() or verdict == "blank":
+                    evidence = "unconfirmed_result"   # no operator, or a logged result that is neither Pass nor Fail
+                else:
+                    evidence = "verified_completion"
             elif t["last_completed_seed"] or t["next_due_seed"]:
                 completed, evidence = t["last_completed_seed"], "baseline_seed"
             if evidence == "verified_completion" and t["frequency_days"]:
