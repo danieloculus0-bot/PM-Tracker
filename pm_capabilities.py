@@ -49,6 +49,8 @@ _MANIFEST = {
         "effect": "read",
         "inputs": {"data_dir": "existing folder", "as_of": "optional ISO date"},
         "receipt": ["as_of", "source_sha256", "machines", "limitations"],
+        "availability_rule": "machines[].availability.state comes only from explicit out-of-service designations "
+                             "and open requests marked machine down; PM warnings never change it",
         "status": "experimental",
         "requires": "A PM Tracker data folder; synthetic data only in public tests",
     }],
@@ -186,15 +188,56 @@ def _machines(pm, folder: Path, day: date) -> list:
         con = sqlite3.connect(folder / "pm_app.db")
         con.row_factory = sqlite3.Row
         try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(maintenance_requests)")}
+            down_col = ", machine_down" if "machine_down" in cols else ""
             requests = [dict(r) for r in con.execute(
-                "SELECT request_number, priority, status, submitted_at, description FROM maintenance_requests "
+                f"SELECT request_number, priority, status, submitted_at, description{down_col} FROM maintenance_requests "
                 "WHERE machine_id=? AND status!='Closed' ORDER BY submitted_at", (m["machine_id"],))]
         finally:
             con.close()
         machines.append({"machine_id": m["machine_id"], "machine_name": m["machine_name"],
                          "department": m["department"], "criticality": m["criticality"],
-                         "tasks": rows, "open_requests": requests})
+                         "tasks": rows, "open_requests": requests,
+                         "availability": availability(m.get("availability", ""), rows, requests)})
     return machines
+
+
+OUT_OF_SERVICE_WORDS = ("out of service", "out-of-service", "oos", "down", "unavailable", "retired",
+                        "locked out", "tagged out")
+
+
+def availability(designation: str, tasks: list, requests: list) -> dict:
+    """Availability from explicit records only. Owner rule (Routing & Planning Bible C6):
+
+    An overdue PM is an administrative condition, not evidence a machine is unavailable, and it never
+    independently blocks quoting, routing, scheduling, job release or production. A missing completion
+    record does not establish failure. Only an explicit out-of-service designation, a recorded breakdown
+    (an open request marked "machine is down") or a scheduled maintenance reservation changes availability.
+    PM Tracker records no reservations, so ``reservations`` says so rather than assuming none.
+    """
+    basis, warnings = [], []
+    d = (designation or "").strip()
+    if d and d.lower() in OUT_OF_SERVICE_WORDS:
+        basis.append({"kind": "out_of_service_designation", "detail": f"Machines sheet Availability = '{d}'"})
+    for r in requests:
+        if r.get("machine_down"):
+            basis.append({"kind": "recorded_downtime", "detail": f"open request {r['request_number']} marked machine down"})
+    for t in tasks:
+        if t["verified_status"] == "overdue":
+            warnings.append({"kind": "pm_overdue", "task": t["task_name"], "due": t["verified_next_due"]})
+        elif t["evidence"] == "failed_completion":
+            warnings.append({"kind": "pm_failed_result", "task": t["task_name"], "completed_at": t["completed_at"],
+                             "note": "repeat the PM; record a breakdown or out-of-service designation if the machine "
+                                     "must not run"})
+        elif t["evidence"] in ("none", "baseline_seed", "unconfirmed_result"):
+            warnings.append({"kind": "pm_record_missing_or_unverified", "task": t["task_name"],
+                             "evidence": t["evidence"]})
+    state = "unavailable" if basis else "available"
+    return {"state": state, "basis": basis, "pm_warnings": warnings,
+            "pm_warnings_block": False,
+            "reservations": "not recorded by PM Tracker",
+            "rule": "PM lateness or missing PM records are warnings only; availability comes from explicit "
+                    "downtime, out-of-service, failure or reservation records."}
 
 
 def execute(request: dict) -> dict:
