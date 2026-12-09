@@ -105,6 +105,11 @@ def init_db():
             closed_at TEXT
         )
     """)
+    # Additive: a request can record that the machine is actually down. This, an explicit Availability
+    # designation on the Machines sheet, is what affects availability; PM lateness never does.
+    req_cols = {row[1] for row in cur.execute("PRAGMA table_info(maintenance_requests)")}
+    if "machine_down" not in req_cols:
+        cur.execute("ALTER TABLE maintenance_requests ADD COLUMN machine_down INTEGER")  # 1 = down, NULL/0 = not stated
 
     conn.commit()
     conn.close()
@@ -208,6 +213,7 @@ def read_machines():
     col_serial = find_col(headers, ["Serial Number", "SerialNumber"], required=False)
     col_criticality = find_col(headers, ["Criticality"], required=False)
     col_notes = find_col(headers, ["Notes"], required=False)
+    col_availability = find_col(headers, ["Availability", "Out of Service", "Service Status"], required=False)
 
     machines = []
     for row in range(2, ws.max_row + 1):
@@ -226,6 +232,7 @@ def read_machines():
             "serial_number": str(ws.cell(row=row, column=col_serial).value or "").strip() if col_serial else "",
             "criticality": str(ws.cell(row=row, column=col_criticality).value or "").strip() if col_criticality else "",
             "notes": str(ws.cell(row=row, column=col_notes).value or "").strip() if col_notes else "",
+            "availability": str(ws.cell(row=row, column=col_availability).value or "").strip() if col_availability else "",
         })
 
     wb.close()
@@ -785,7 +792,7 @@ def next_request_number():
     return f"MWO-{datetime.now().strftime('%Y%m%d')}-{next_id:03d}"
 
 
-def add_maintenance_request(submitted_by, machine_id, location, priority, description):
+def add_maintenance_request(submitted_by, machine_id, location, priority, description, machine_down=False):
     machines = machine_lookup()
     machine = machines.get(machine_id, {}) if machine_id else {}
 
@@ -810,9 +817,10 @@ def add_maintenance_request(submitted_by, machine_id, location, priority, descri
             status,
             assigned_to,
             resolution_notes,
-            closed_at
+            closed_at,
+            machine_down
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         request_number,
         submitted_by,
@@ -825,7 +833,8 @@ def add_maintenance_request(submitted_by, machine_id, location, priority, descri
         "Open",
         "",
         "",
-        None
+        None,
+        1 if machine_down else 0
     ))
     conn.commit()
     row = conn.execute("SELECT last_insert_rowid() AS id").fetchone()
@@ -1793,7 +1802,8 @@ def maintenance():
         if not submitted_by or not description:
             return "Submitted by and description are required.", 400
 
-        req_id = add_maintenance_request(submitted_by, machine_id, location, priority, description)
+        machine_down = request.form.get("machine_down") == "1"
+        req_id = add_maintenance_request(submitted_by, machine_id, location, priority, description, machine_down)
         return redirect(url_for("maintenance_request_detail", req_id=req_id))
 
     options = '<option value="">General / Not Tied To Machine</option>'
@@ -1864,6 +1874,10 @@ def maintenance():
                 <div>
                     <div class="muted" style="margin-bottom:8px;">Location</div>
                     <input type="text" name="location" placeholder="Department, bay, cell, or area">
+                </div>
+                <div class="form-full">
+                    <label><input type="checkbox" name="machine_down" value="1"> Machine is down (cannot run until this request is closed)</label>
+                    <div class="muted">Only check this for an actual breakdown or unsafe condition. A late or missing PM is not a reason; it stays a warning.</div>
                 </div>
                 <div class="form-full">
                     <div class="muted" style="margin-bottom:8px;">Description</div>

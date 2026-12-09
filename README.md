@@ -41,3 +41,13 @@ Do not commit or upload real assets, maintenance records, exports, site configur
 The application does not implement machine isolation, LOTO verification, user authentication, TLS termination, or production ERP integration. PM task notes are not substitutes for actual safety procedures.
 
 See [AGENTS.md](AGENTS.md) for public-repository confidentiality rules.
+
+## Overdue PM is a warning, never a block (owner rule)
+
+An overdue preventive-maintenance task is an administrative condition, not evidence that a machine is unavailable. It must never on its own block quoting, routing, scheduling, job release or production, and a missing completion record does not establish machine failure. PM Tracker shows overdue work prominently, and its capability receipt (`python -m pm_capabilities`) reports each machine's `availability` separately:
+
+- `state` is `unavailable` **only** for an explicit `Availability` designation on the Machines sheet (`Out of Service`, `Down`, `Unavailable`, `Locked Out`, `Tagged Out`, `Retired`) or an open maintenance request marked **Machine is down**.
+- `pm_warnings` lists overdue, failed-result and missing or unverified PM records, and `pm_warnings_block` is always `false`.
+- `reservations` says `not recorded by PM Tracker`. Scheduled maintenance reservations belong to the scheduler and are not assumed absent.
+
+Consumers (AXIOM, EZ Methods, BEAN) must honor this split. Regression tests: `tests/test_pm_never_blocks_availability.py`. The full rule is in the AXIOM Routing & Planning Doctrine (`docs/ROUTING_PLANNING_DOCTRINE.md` in Axiom_Beta), section *Equipment availability*.
